@@ -30,15 +30,71 @@ window.__ModuleLoader__.load({
     const format = (x, digits = 2) => num(x) === null ? '--' : Number(x).toFixed(digits)
     const signed = x => num(x) === null ? '--' : `${Number(x) > 0 ? '+' : ''}${Number(x).toFixed(2)}`
     const direction = x => num(x) > 0 ? 'sp-up' : num(x) < 0 ? 'sp-down' : 'sp-flat'
-    function Chart({ points }) {
+    // A-share sessions in Asia/Shanghai; exchange holidays are not modelled,
+    // so a holiday weekday is treated as a trading day and simply shows the
+    // most recent available quotes.
+    function tradingSession(date = new Date()) {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(date)
+      const get = type => parts.find(part => part.type === type)?.value
+      const minutes = Number(get('hour')) * 60 + Number(get('minute'))
+      const weekday = !['Sat', 'Sun'].includes(get('weekday'))
+      const open = weekday && ((minutes >= 555 && minutes <= 695) || (minutes >= 775 && minutes <= 905))
+      return { open, label: open ? '交易时段 · 自动刷新中' : '非交易时段 · 自动刷新已暂停' }
+    }
+    function movingAverage(values, period) {
+      let sum = 0
+      return values.map((value, index) => {
+        sum += value
+        if (index >= period) sum -= values[index - period]
+        return index >= period - 1 ? sum / period : null
+      })
+    }
+    const ALERT_KEY = 'dsh-stock-panel-alerts-v1'
+    // Shared across panel mounts (main view and conversation dock) so the
+    // same alert is not notified twice from two mounted panels.
+    const sessionAlerted = new Set()
+    function shanghaiDate(date = new Date()) {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date)
+    }
+    // Factual alerts only: name, price, percent change and the trigger.
+    function evaluateAlerts(quotes, watchlist) {
+      const watched = new Set(watchlist)
+      const alerts = []
+      for (const quote of quotes || []) {
+        if (!quote || typeof quote.symbol !== 'string' || !watched.has(quote.symbol.toLowerCase())) continue
+        const symbol = quote.symbol.toLowerCase(), name = quote.name || symbol
+        const percent = num(quote.percent), ratio = num(quote.volumeRatio)
+        const base = `${name}（${symbol}）现价 ${format(quote.price)}，涨跌幅 ${signed(percent)}%`
+        const push = (type, reason) => alerts.push({ symbol, name, price: num(quote.price), percent, type, text: `${base}，${reason}。` })
+        if (percent !== null && percent >= 5) push('up5', '涨幅达到 5%')
+        else if (percent !== null && percent >= 3) push('up3', '涨幅达到 3%')
+        else if (percent !== null && percent <= -5) push('down5', '跌幅达到 5%')
+        else if (percent !== null && percent <= -3) push('down3', '跌幅达到 3%')
+        if (ratio !== null && ratio >= 2) push('volume', `量比 ${format(ratio)}，成交量明显放大`)
+      }
+      return alerts
+    }
+    function loadAlerted(today) {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(ALERT_KEY) || 'null')
+        return parsed && parsed.date === today && Array.isArray(parsed.keys) ? parsed.keys.filter(key => typeof key === 'string') : []
+      } catch { return [] }
+    }
+    function saveAlerted(today, keys) {
+      try { localStorage.setItem(ALERT_KEY, JSON.stringify({ date: today, keys })) } catch { /* session set still prevents repeats */ }
+    }
+    function Chart({ points, mode = 'line' }) {
       const [selection, setSelection] = useState(null)
       const touchStart = useRef(null)
-      const data = points.map(p => ({ time: p.time, price: num(p.price), volume: num(p.volume) })).filter(p => p.price !== null)
+      const data = points.map(p => ({ time: p.time, price: num(p.price), open: num(p.open), high: num(p.high), low: num(p.low), volume: num(p.volume) })).filter(p => p.price !== null)
       useEffect(() => { setSelection(null) }, [points])
       const selectedIndex = selection?.points === points && selection.index < data.length ? selection.index : null
       if (!data.length) return h('div', { className: 'sp-empty' }, '暂无走势图数据')
+      const candle = mode === 'candle' && data.every(p => p.open !== null && p.high !== null && p.low !== null)
+      const averages = candle ? [5, 20, 60].map(period => ({ period, values: movingAverage(data.map(p => p.price), period) })) : []
       const w = 800, top = 20, bottom = 205, volumeTop = 230, volumeBottom = 300
-      const prices = data.map(p => p.price), low = Math.min(...prices), high = Math.max(...prices)
+      const scaleValues = candle ? [...data.flatMap(p => [p.high, p.low]), ...averages.flatMap(a => a.values.filter(v => v !== null))] : data.map(p => p.price)
+      const low = Math.min(...scaleValues), high = Math.max(...scaleValues)
       const pad = (high - low) * 0.08 || Math.abs(high) * 0.01 || 1
       const min = low - pad, max = high + pad, vmax = Math.max(0, ...data.map(p => p.volume || 0)) || 1
       const x = i => data.length === 1 ? w / 2 : 8 + i * (w - 16) / (data.length - 1)
@@ -46,6 +102,8 @@ window.__ModuleLoader__.load({
       const line = data.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.price).toFixed(1)}`).join(' ')
       const area = `${line} L${x(data.length - 1).toFixed(1)},${bottom} L${x(0).toFixed(1)},${bottom} Z`
       const barWidth = Math.max(1, Math.min(10, (w - 16) / data.length * 0.6))
+      const maColors = { 5: '#f2c66d', 20: '#6b9cff', 60: '#c792ea' }
+      const maPath = values => values.map((value, i) => value === null ? '' : `${i && values[i - 1] !== null ? 'L' : 'M'}${x(i).toFixed(1)},${y(value).toFixed(1)}`).filter(Boolean).join(' ')
       function selectPointer(event) {
         const rect = event.currentTarget.getBoundingClientRect()
         if (!rect.width) return
@@ -66,15 +124,21 @@ window.__ModuleLoader__.load({
         h('svg', { viewBox: `0 0 ${w} 310`, preserveAspectRatio: 'none', role: 'group', tabIndex: 0, 'aria-label': '价格走势与成交量，使用方向键选择数据点', onKeyDown: selectKey, onPointerDown: event => { if (event.pointerType === 'touch') { touchStart.current = { id: event.pointerId, x: event.clientX, y: event.clientY }; return } selectPointer(event); event.currentTarget.focus(); if (event.currentTarget.setPointerCapture) event.currentTarget.setPointerCapture(event.pointerId) }, onPointerMove: event => { if (event.pointerType === 'touch') { const start = touchStart.current; if (start && (Math.abs(event.clientX - start.x) > 10 || Math.abs(event.clientY - start.y) > 10)) touchStart.current = null } else if (event.buttons) selectPointer(event) }, onPointerUp: event => { const start = touchStart.current; if (event.pointerType === 'touch' && start && start.id === event.pointerId) selectPointer(event); touchStart.current = null }, onPointerCancel: () => { touchStart.current = null } },
           h('defs', null, h('linearGradient', { id: 'sp-fill', x1: '0', x2: '0', y1: '0', y2: '1' }, h('stop', { offset: '0%', stopColor: '#568bff', stopOpacity: '.32' }), h('stop', { offset: '100%', stopColor: '#568bff', stopOpacity: '0' }))),
           [top, (top + bottom) / 2, bottom, volumeBottom].map((v, i) => h('line', { key: i, x1: 0, y1: v, x2: w, y2: v, stroke: '#263447', strokeWidth: 1 })),
-          h('path', { d: area, fill: 'url(#sp-fill)' }), h('path', { d: line, fill: 'none', stroke: '#6b9cff', strokeWidth: 2, vectorEffect: 'non-scaling-stroke' }),
-          data.map((p, i) => h('rect', { key: i, x: x(i) - barWidth / 2, y: volumeBottom - Math.max(0, p.volume || 0) / vmax * (volumeBottom - volumeTop), width: barWidth, height: Math.max(0, p.volume || 0) / vmax * (volumeBottom - volumeTop), fill: i && p.price < data[i - 1].price ? '#32bd99' : '#ee6b70', opacity: '.7' })),
+          candle ? h(React.Fragment, null,
+            averages.map(a => h('path', { key: `ma${a.period}`, d: maPath(a.values), fill: 'none', stroke: maColors[a.period], strokeWidth: 1.5, vectorEffect: 'non-scaling-stroke', className: `sp-ma sp-ma${a.period}` })),
+            data.map((p, i) => { const up = p.price >= p.open, color = up ? '#ee6b70' : '#32bd99'; return h('g', { key: i, className: 'sp-candle' }, h('line', { x1: x(i), x2: x(i), y1: y(p.high), y2: y(p.low), stroke: color, strokeWidth: 1, vectorEffect: 'non-scaling-stroke' }), h('rect', { x: x(i) - barWidth / 2, y: y(Math.max(p.open, p.price)), width: barWidth, height: Math.max(1, Math.abs(y(p.open) - y(p.price))), fill: color })) }))
+            : h(React.Fragment, null, h('path', { d: area, fill: 'url(#sp-fill)' }), h('path', { d: line, fill: 'none', stroke: '#6b9cff', strokeWidth: 2, vectorEffect: 'non-scaling-stroke' })),
+          data.map((p, i) => h('rect', { key: i, x: x(i) - barWidth / 2, y: volumeBottom - Math.max(0, p.volume || 0) / vmax * (volumeBottom - volumeTop), width: barWidth, height: Math.max(0, p.volume || 0) / vmax * (volumeBottom - volumeTop), fill: candle ? (p.price >= p.open ? '#ee6b70' : '#32bd99') : i && p.price < data[i - 1].price ? '#32bd99' : '#ee6b70', opacity: '.7' })),
           selectedPoint && h('g', { className: 'sp-chart-cross', pointerEvents: 'none' },
             h('line', { x1: x(selectedIndex), x2: x(selectedIndex), y1: top, y2: volumeBottom }),
             h('line', { x1: 0, x2: w, y1: y(selectedPoint.price), y2: y(selectedPoint.price) }),
             h('circle', { cx: x(selectedIndex), cy: y(selectedPoint.price), r: 4 }))),
         h('div', { className: 'sp-chart-times' }, h('span', null, String(data[0].time ?? '')), h('span', null, '成交量'), h('span', null, String(data[data.length - 1].time ?? ''))),
+        candle && h('div', { className: 'sp-chart-selection sp-ma-legend' }, averages.map(a => { const value = selectedIndex === null ? a.values[a.values.length - 1] : a.values[selectedIndex]; return h('span', { key: a.period, style: { color: maColors[a.period] } }, `MA${a.period} ${format(value)}`) })),
         selectedPoint && h('div', { className: 'sp-chart-selection', role: 'status', 'aria-live': 'polite' },
-          h('span', null, `时间 ${String(selectedPoint.time ?? '--')}`), h('span', null, `价格 ${format(selectedPoint.price)}`), h('span', null, `成交量 ${selectedPoint.volume === null ? '--' : selectedPoint.volume.toLocaleString('zh-CN')}（来源单位待确认）`)))
+          h('span', null, `时间 ${String(selectedPoint.time ?? '--')}`),
+          candle ? h(React.Fragment, null, h('span', null, `开 ${format(selectedPoint.open)}`), h('span', null, `高 ${format(selectedPoint.high)}`), h('span', null, `低 ${format(selectedPoint.low)}`), h('span', null, `收 ${format(selectedPoint.price)}`)) : h('span', null, `价格 ${format(selectedPoint.price)}`),
+          h('span', null, `成交量 ${selectedPoint.volume === null ? '--' : selectedPoint.volume.toLocaleString('zh-CN')} 手`)))
     }
     const displayText = value => value === null || value === undefined || value === '' ? '--' : String(value)
     const quantity = value => num(value) === null ? '--' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 2 })
@@ -264,6 +328,7 @@ window.__ModuleLoader__.load({
       const searchId = useRef(`sp-search-${Math.random().toString(36).slice(2)}`)
       const [selected, setSelected] = useSelectedSymbol()
       const [period, setPeriod] = useState('minute')
+      const [chartMode, setChartMode] = useState('line')
       const [version, setVersion] = useState(0)
       const [quotes, setQuotes] = useState([])
       const [quoteLoading, setQuoteLoading] = useState(true)
@@ -275,6 +340,13 @@ window.__ModuleLoader__.load({
       const [detailLoading, setDetailLoading] = useState(true)
       const [detailError, setDetailError] = useState('')
       const [storageError, setStorageError] = useState('')
+      const [quoteTick, setQuoteTick] = useState(0)
+      const [chartTick, setChartTick] = useState(0)
+      const [session, setSession] = useState(() => tradingSession())
+      const [alerts, setAlerts] = useState([])
+      const [notifyPermission, setNotifyPermission] = useState(() => typeof Notification !== 'undefined' ? Notification.permission : 'unsupported')
+      const quoteIdentity = useRef('')
+      const chartIdentity = useRef('')
       const firstSave = useRef(true)
       useEffect(() => {
         try { localStorage.setItem(KEY, JSON.stringify(watchlist)); setStorageError('') }
@@ -282,24 +354,60 @@ window.__ModuleLoader__.load({
         firstSave.current = false
       }, [watchlist])
       const symbols = [...new Set([...INDEXES, ...watchlist])].join(',')
+      // Auto-refresh only during trading hours and while the page is visible.
+      // Intervals stay at or above the server-side 15 second cache.
+      useEffect(() => {
+        const check = () => setSession(tradingSession())
+        check()
+        const quoteTimer = setInterval(() => { check(); if (tradingSession().open && !document.hidden) setQuoteTick(value => value + 1) }, 15000)
+        const chartTimer = setInterval(() => { if (tradingSession().open && !document.hidden) setChartTick(value => value + 1) }, 30000)
+        const onVisible = () => { check(); if (!document.hidden && tradingSession().open) { setQuoteTick(value => value + 1); setChartTick(value => value + 1) } }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => { clearInterval(quoteTimer); clearInterval(chartTimer); document.removeEventListener('visibilitychange', onVisible) }
+      }, [])
       useEffect(() => {
         const controller = new AbortController()
-        setQuoteLoading(true); setQuoteError('')
+        const identity = `${symbols}:${version}`
+        if (quoteIdentity.current !== identity) { quoteIdentity.current = identity; setQuoteLoading(true); setQuoteError('') }
         request('quotes', { symbols }, controller.signal).then(data => {
           if (!Array.isArray(data?.quotes)) throw new Error('行情响应格式无效')
           setQuotes(data.quotes); setQuoteError(Array.isArray(data.errors) && data.errors.length ? data.errors.join('；') : ''); setQuoteLoading(false)
         }).catch(error => { if (!controller.signal.aborted) { setQuoteError(String(error?.message || error)); setQuoteLoading(false) } })
         return () => controller.abort()
-      }, [symbols, version])
+      }, [symbols, version, quoteTick])
+      // The host exposes no notification API (only slots/layout), so alerts
+      // show as an in-panel banner plus, with user permission, a browser
+      // Notification. Each symbol/type fires at most once per Shanghai day.
+      useEffect(() => {
+        if (!quotes.length) return
+        const today = shanghaiDate()
+        const seen = new Set(loadAlerted(today))
+        const fresh = evaluateAlerts(quotes, watchlist).filter(alert => !seen.has(`${alert.symbol}:${alert.type}`) && !sessionAlerted.has(`${today}:${alert.symbol}:${alert.type}`))
+        if (!fresh.length) return
+        fresh.forEach(alert => { seen.add(`${alert.symbol}:${alert.type}`); sessionAlerted.add(`${today}:${alert.symbol}:${alert.type}`) })
+        saveAlerted(today, [...seen])
+        setAlerts(previous => [...fresh, ...previous].slice(0, 10))
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          fresh.forEach(alert => { try { new Notification('股票行情提醒', { body: alert.text }) } catch { /* banner already shows it */ } })
+        }
+      }, [quotes, watchlist])
+      function enableNotifications() {
+        if (typeof Notification === 'undefined') return
+        try {
+          const result = Notification.requestPermission(permission => setNotifyPermission(permission))
+          if (result && typeof result.then === 'function') result.then(permission => setNotifyPermission(permission)).catch(() => {})
+        } catch { /* permission stays as-is; banner alerts still work */ }
+      }
       useEffect(() => {
         const controller = new AbortController()
-        setChartLoading(true); setChartError(''); setChart(null)
+        const identity = `${selected}:${period}:${version}`
+        if (chartIdentity.current !== identity) { chartIdentity.current = identity; setChartLoading(true); setChartError(''); setChart(null) }
         request('chart', { symbol: selected, period }, controller.signal).then(data => {
           if (!Array.isArray(data?.points)) throw new Error('走势图响应格式无效')
           setChart(data); setChartLoading(false)
         }).catch(error => { if (!controller.signal.aborted) { setChartError(String(error?.message || error)); setChartLoading(false) } })
         return () => controller.abort()
-      }, [selected, period, version])
+      }, [selected, period, version, chartTick])
       useEffect(() => {
         let controller = null
         let stopped = false
@@ -362,8 +470,12 @@ window.__ModuleLoader__.load({
           isWatch && h('button', { type: 'button', className: 'sp-remove', onClick: () => remove(symbol), 'aria-label': `删除 ${q?.name || symbol}` }, '×'))
       }
       return h('section', { className: 'sp-panel' },
-        h('header', { className: 'sp-header' }, h('div', null, h('div', { className: 'sp-eyebrow' }, 'MARKET OVERVIEW'), h('h2', null, '股票面板'), h('p', null, '关注市场，掌握自选动态')), h('div', { className: 'sp-header-actions' }, h(HeaderSearch), h('button', { type: 'button', className: 'sp-refresh', onClick: () => setVersion(v => v + 1), disabled: quoteLoading || chartLoading }, quoteLoading || chartLoading ? '刷新中…' : '↻ 刷新'))),
+        h('header', { className: 'sp-header' }, h('div', null, h('div', { className: 'sp-eyebrow' }, 'MARKET OVERVIEW'), h('h2', null, '股票面板'), h('p', null, `关注市场，掌握自选动态 · ${session.label}`)), h('div', { className: 'sp-header-actions' }, h(HeaderSearch), notifyPermission === 'default' && h('button', { type: 'button', className: 'sp-refresh', onClick: enableNotifications }, '开启浏览器提醒'), h('button', { type: 'button', className: 'sp-refresh', onClick: () => setVersion(v => v + 1), disabled: quoteLoading || chartLoading }, quoteLoading || chartLoading ? '刷新中…' : '↻ 刷新'))),
         storageError && h('p', { role: 'alert', className: 'sp-error' }, storageError),
+        alerts.length > 0 && h('div', { className: 'sp-alerts', role: 'status', 'aria-live': 'polite' },
+          h('strong', null, '异动提醒'),
+          alerts.map((alert, index) => h('p', { key: `${alert.symbol}-${alert.type}-${index}` }, alert.text)),
+          h('button', { type: 'button', onClick: () => setAlerts([]) }, '清除提醒')),
         h('div', { className: 'sp-grid' },
           h('aside', { className: 'sp-sidebar' }, h('div', { className: 'sp-group-title' }, '市场指数'),
             quoteError && h('div', { className: 'sp-error', role: 'alert' }, `行情加载失败：${quoteError}`),
@@ -378,8 +490,8 @@ window.__ModuleLoader__.load({
             inputError && h('div', { className: 'sp-error', role: 'alert' }, inputError),
             watchlist.length ? watchlist.map(symbol => row(symbol, true)) : h('div', { className: 'sp-muted' }, '暂无自选股，输入代码添加。')),
           h('main', { className: 'sp-detail sp-detail-layout' }, h('div', { className: 'sp-chart-column' }, h('div', { className: 'sp-detail-head' }, h('div', null, h('div', { className: 'sp-detail-name' }, chart?.name || current?.name || selected), h('div', { className: 'sp-code' }, selected, current?.time ? ` · ${new Date(current.time * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}` : '')), h('div', { className: `sp-detail-price ${direction(current?.percent)}` }, h('strong', null, format(current?.price)), h('small', null, `${signed(current?.change)}  ${signed(current?.percent)}${num(current?.percent) === null ? '' : '%'}`))),
-            h('div', { className: 'sp-toolbar' }, h('div', { className: 'sp-tabs', role: 'group', 'aria-label': '走势图周期' }, [['minute', '分时'], ['daily', '日线']].map(([value, label]) => h('button', { key: value, type: 'button', className: period === value ? 'active' : '', 'aria-pressed': period === value, onClick: () => setPeriod(value) }, label))), h('span', { className: 'sp-muted' }, '价格 / 成交量')),
-            chartLoading ? h('div', { className: 'sp-empty', role: 'status' }, '正在加载走势图…') : chartError ? h('div', { className: 'sp-empty sp-error', role: 'alert' }, `走势图加载失败：${chartError}`) : h(Chart, { points: chart?.points || [] }),
+            h('div', { className: 'sp-toolbar' }, h('div', { className: 'sp-tabs', role: 'group', 'aria-label': '走势图周期' }, [['minute', '分时'], ['daily', '日线']].map(([value, label]) => h('button', { key: value, type: 'button', className: period === value ? 'active' : '', 'aria-pressed': period === value, onClick: () => setPeriod(value) }, label))), period === 'daily' && h('div', { className: 'sp-tabs', role: 'group', 'aria-label': '日线图类型' }, [['line', '折线'], ['candle', 'K线']].map(([value, label]) => h('button', { key: value, type: 'button', className: chartMode === value ? 'active' : '', 'aria-pressed': chartMode === value, onClick: () => setChartMode(value) }, label))), h('span', { className: 'sp-muted' }, '价格 / 成交量')),
+            chartLoading ? h('div', { className: 'sp-empty', role: 'status' }, '正在加载走势图…') : chartError ? h('div', { className: 'sp-empty sp-error', role: 'alert' }, `走势图加载失败：${chartError}`) : h(Chart, { points: chart?.points || [], mode: period === 'daily' ? chartMode : 'line' }),
             h('p', { className: 'sp-footnote' }, '行情数据仅供参考，不构成投资建议。'), h(InsightTabs, { symbol: selected, version })), h(MarketDetail, { data: detail?.symbol === selected ? detail.data : null, loading: detailLoading || (detail && detail.symbol !== selected), error: detailError, symbol: selected, watched: watchlist.includes(selected), watchlistFull: new Set([...INDEXES, ...watchlist, selected]).size > 30, onAddWatch: () => addSymbol(selected) }))))
     }
     const css = `.sp-panel{box-sizing:border-box;background:#101722;color:#e8eef8;border:1px solid #283547;border-radius:16px;padding:24px;max-width:1200px;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}.sp-panel *{box-sizing:border-box}.sp-panel button,.sp-panel input{font:inherit}.sp-panel button{cursor:pointer}.sp-header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px}.sp-header h2{margin:4px 0;font-size:24px;color:#f3f6ff}.sp-header p,.sp-footnote{margin:4px 0;color:#8290a6;font-size:12px}.sp-eyebrow{font-size:10px;letter-spacing:.15em;color:#6e9aff;font-weight:700}.sp-refresh,.sp-form button{border:1px solid #365487;background:#233c67;color:#d9e7ff;border-radius:8px;padding:8px 13px}.sp-refresh:disabled{opacity:.55;cursor:wait}.sp-grid{display:grid;grid-template-columns:minmax(220px,290px) minmax(0,1fr);gap:18px}.sp-sidebar,.sp-detail{background:#151f2d;border:1px solid #283649;border-radius:12px;padding:16px;min-width:0}.sp-group-title{font-weight:700;font-size:13px;color:#dbe5f5;margin:2px 0 10px;display:flex;justify-content:space-between}.sp-group-title span,.sp-muted,.sp-code{color:#8493a8;font-size:12px}.sp-watch-title{margin-top:22px}.sp-row{display:flex;align-items:center;border-radius:8px}.sp-row:hover,.sp-selected{background:#202e41}.sp-row-main{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1;min-width:0;border:0;background:transparent;color:inherit;padding:9px;text-align:left}.sp-name,.sp-values{display:flex;flex-direction:column;gap:4px;min-width:0}.sp-name strong{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sp-name small,.sp-values small{font-size:11px;color:#8493a8}.sp-values{text-align:right;white-space:nowrap}.sp-values strong{font-size:13px}.sp-values.sp-up small,.sp-up{color:#f4777d}.sp-values.sp-down small,.sp-down{color:#40cba8}.sp-flat{color:#d4dfed}.sp-remove{border:0;background:transparent;color:#8090a5;font-size:20px;padding:4px 8px}.sp-remove:hover{color:#f4777d}.sp-form{display:flex;gap:6px;margin-bottom:8px}.sp-form input{width:100%;min-width:0;background:#101824;color:#eef4ff;border:1px solid #34445a;border-radius:8px;padding:8px;font-size:12px}.sp-form button{font-size:12px;white-space:nowrap}.sp-error{color:#ff858a;font-size:12px;overflow-wrap:anywhere;margin:8px 0}.sp-detail-head{display:flex;justify-content:space-between;gap:12px;align-items:start}.sp-detail-name{font-size:20px;font-weight:700}.sp-code{margin-top:5px}.sp-detail-price{display:flex;flex-direction:column;text-align:right;gap:5px}.sp-detail-price strong{font-size:25px}.sp-detail-price small{font-size:12px}.sp-toolbar{display:flex;align-items:center;justify-content:space-between;margin:26px 0 12px}.sp-tabs{display:flex;gap:5px;background:#101824;border-radius:8px;padding:3px}.sp-tabs button{border:0;background:transparent;color:#93a2b7;border-radius:6px;padding:6px 14px;font-size:12px}.sp-tabs button.active{background:#30496d;color:#eef4ff}.sp-chart-wrap{position:relative;padding-left:44px}.sp-chart-wrap svg{display:block;width:100%;height:260px;overflow:visible}.sp-chart-labels{position:absolute;left:0;top:10px;height:150px;display:flex;flex-direction:column;justify-content:space-between;color:#8290a6;font-size:10px}.sp-chart-times{display:flex;justify-content:space-between;color:#8290a6;font-size:10px;margin-top:6px}.sp-empty{display:flex;align-items:center;justify-content:center;min-height:260px;color:#8493a8;font-size:13px;text-align:center;overflow-wrap:anywhere}.sp-empty.sp-error{color:#ff858a}.sp-footnote{margin-top:20px}.sp-panel button:focus-visible,.sp-panel input:focus-visible{outline:2px solid #8baeff;outline-offset:2px}@media(max-width:700px){.sp-panel{padding:14px}.sp-grid{grid-template-columns:1fr}.sp-chart-wrap svg{height:200px}}`
@@ -412,6 +524,10 @@ window.__ModuleLoader__.load({
 .sp-news{margin-top:16px;border:1px solid #263b53;background:#0b1726;min-width:0}.sp-news-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;color:#e2ebf7}.sp-news-refresh{border:1px solid #435670;background:#17283b;color:#cbd9eb;padding:4px 8px;border-radius:3px;font-size:11px}.sp-news-refresh:disabled{opacity:.6;cursor:wait}.sp-news-tabs{display:flex;gap:4px;padding:0 12px;border-bottom:1px solid #263b53}.sp-news-tabs button{border:0;border-bottom:2px solid transparent;background:transparent;color:#9aabc0;padding:7px 12px}.sp-news-tabs button.active{color:#f5f7fb;border-bottom-color:#e05259}.sp-news-list{list-style:none;margin:0;padding:0 12px}.sp-news-list li{padding:10px 0;border-bottom:1px solid #1c3048;min-width:0}.sp-news-list li:last-child{border-bottom:0}.sp-news-meta{display:flex;flex-wrap:wrap;gap:4px 12px;margin-bottom:4px;color:#8fa3bc;font-size:11px;overflow-wrap:anywhere}.sp-news-list a,.sp-news-title{color:#dce7f5;line-height:1.5;overflow-wrap:anywhere}.sp-news-list a:hover{color:#ff858b}.sp-news-list a:focus-visible{outline:2px solid #f0666e;outline-offset:2px}.sp-news-status{padding:12px;color:#91a5be;font-size:12px;overflow-wrap:anywhere}.sp-news-status.sp-error{color:#f4777d}
 @container (max-width: 900px){.sp-detail-layout,.sp-dock .sp-detail-layout{grid-template-columns:minmax(0,1fr)}}
 @container (max-width: 620px){.sp-grid{grid-template-columns:minmax(0,1fr)}.sp-sidebar,.sp-detail{padding:10px}.sp-header{align-items:flex-start}.sp-chart-wrap svg{min-height:170px}}
+.sp-alerts{margin:0 0 10px;padding:10px 12px;background:#2a1a12;border:1px solid #8a5a2b;border-radius:3px;color:#f5d9b8;font-size:12px}
+.sp-alerts strong{color:#f2c66d}
+.sp-alerts p{margin:4px 0}
+.sp-alerts button{margin-top:4px;border:1px solid #8a5a2b;background:transparent;color:#f5d9b8;border-radius:3px;padding:3px 8px;font-size:11px;cursor:pointer}
 `;
     function StockIcon() {
       return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, 'aria-hidden': true }, h('path', { d: 'M3 19h18M5 16l4-5 4 2 6-8M16 5h3v3' }))
